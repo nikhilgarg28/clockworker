@@ -105,6 +105,46 @@ impl<T, K: QueueKey, F: Future<Output = T> + 'static> Future for CancelableFutur
     }
 }
 
+/// Lightweight wrapper for fire-and-forget tasks that don't need a JoinState.
+/// The result is discarded when the future completes.
+struct DetachedFuture<K: QueueKey, F: Future + 'static> {
+    header: Arc<TaskHeader<K>>,
+    fut: Pin<Box<F>>,
+    catch_panics: bool,
+}
+
+impl<K: QueueKey, F: Future + 'static> DetachedFuture<K, F> {
+    fn new(header: Arc<TaskHeader<K>>, fut: F, catch_panics: bool) -> Self {
+        Self {
+            header,
+            fut: Box::pin(fut),
+            catch_panics,
+        }
+    }
+}
+
+impl<K: QueueKey, F: Future + 'static> Future for DetachedFuture<K, F> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.header.is_cancelled() {
+            return Poll::Ready(());
+        }
+
+        let poll_result = if self.catch_panics {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.fut.as_mut().poll(cx)))
+        } else {
+            Ok(self.fut.as_mut().poll(cx))
+        };
+
+        match poll_result {
+            Ok(Poll::Ready(_)) => Poll::Ready(()),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(_) => Poll::Ready(()),
+        }
+    }
+}
+
 /// Wrapper to create a waker that sets a flag and wakes an AtomicWaker when woken.
 /// Used by `run_until` to detect when the `until` future's dependencies become ready.
 struct UntilWakerWrapper {
@@ -156,6 +196,15 @@ impl<K: QueueKey> QueueHandle<K> {
         F: Future<Output = T> + 'static, // !Send ok
     {
         self.executor.spawn_inner(self.qid, fut)
+    }
+
+    /// Spawn a fire-and-forget task. No JoinHandle or JoinState is allocated,
+    /// making this cheaper than `spawn` when the caller doesn't need the result.
+    pub fn spawn_detached<F>(self: &Self, fut: F)
+    where
+        F: Future + 'static,
+    {
+        self.executor.spawn_detached_inner(self.qid, fut)
     }
 }
 
@@ -241,7 +290,7 @@ impl Default for ExecutorOptions {
             driver_yield: Duration::from_micros(500),
             panic_on_task_panic: true,
             max_polls_per_yield: 61, // same as tokio
-            enable_lifo: false, // disabled by default
+            enable_lifo: false,      // disabled by default
             lifo_skip_interval: 16,
         }
     }
@@ -383,6 +432,48 @@ impl<K: QueueKey> Executor<K> {
         header.enqueue();
 
         JoinHandle::new(header, join)
+    }
+
+    /// Internal method to spawn a detached (fire-and-forget) task onto a queue.
+    /// No JoinState is allocated, making this cheaper than spawn_inner.
+    fn spawn_detached_inner<F>(self: &Rc<Self>, qid: K, fut: F)
+    where
+        F: Future + 'static,
+    {
+        let qid = qid.into();
+        let qidx = self
+            .qids
+            .borrow()
+            .iter()
+            .position(|q| *q == qid)
+            .expect("queue should exist");
+        let mut tasks = self.tasks.borrow_mut();
+        let entry = tasks.vacant_entry();
+        let id = entry.key();
+        let preempt_state = if self.task_queues.len() > 1 {
+            Some(self.preempt_state.clone())
+        } else {
+            None
+        };
+        let header = Arc::new(TaskHeader::new(
+            id,
+            qid,
+            qidx,
+            self.task_queues[qidx].clone(),
+            preempt_state,
+        ));
+        let catch_panics = !self.options.panic_on_task_panic;
+        let wrapped = DetachedFuture::new(header.clone(), fut, catch_panics);
+
+        let waker = futures::task::waker(header.clone());
+
+        entry.insert(TaskRecord {
+            header: header.clone(),
+            waker,
+            fut: Box::pin(wrapped),
+        });
+
+        header.enqueue();
     }
 
     /// Pick the next runnable class by deadline among classes that have
@@ -706,15 +797,16 @@ impl<K: QueueKey> Executor<K> {
         }
     }
 
-    /// Poll a single task and return whether it completed, the start time, and the elapsed time.
-    fn poll_task(&self, id: TaskId, qidx: usize, start: Instant) -> (bool, Duration) {
+    /// Poll a single task and return whether it completed.
+    /// Timing and vruntime charging are handled by the caller (run_timeslice).
+    fn poll_task(&self, id: TaskId) -> bool {
         // Extract the future from the task while keeping the task in the Slab.
         // This allows us to release the borrow before polling, enabling nested spawns.
         let (waker, mut extracted_fut) = {
             let mut tasks = self.tasks.borrow_mut();
             let task = match tasks.get_mut(id) {
                 Some(task) => task,
-                None => return (false, Duration::ZERO),
+                None => return false,
             };
 
             // Clear queued before polling so a wake during poll can enqueue again.
@@ -738,33 +830,21 @@ impl<K: QueueKey> Executor<K> {
         // Now we can poll without holding the tasks borrow, allowing nested spawns
         let poll = extracted_fut.as_mut().poll(&mut cx);
 
-        let end = Instant::now();
-        let elapsed = end.saturating_duration_since(start);
-        self.charge_class(qidx, elapsed);
-
         // Put the future back (or leave placeholder if task completed)
         {
             let mut tasks = self.tasks.borrow_mut();
             let task = match tasks.get_mut(id) {
                 Some(task) => task,
-                None => {
-                    // Task was removed (shouldn't happen, but handle gracefully)
-                    return (false, elapsed);
-                }
+                None => return false,
             };
 
             match poll {
-                Poll::Ready(()) => {
-                    // Task completed - leave the placeholder future in place
-                    // The task will be removed by complete_task later
-                    (true, elapsed)
-                }
+                Poll::Ready(()) => true,
                 Poll::Pending => {
                     // Task still pending - put the future back
                     let placeholder = mem::replace(&mut task.fut, extracted_fut);
-                    // Drop the placeholder
                     drop(placeholder);
-                    (false, elapsed)
+                    false
                 }
             }
         }
@@ -780,6 +860,10 @@ impl<K: QueueKey> Executor<K> {
 
     /// Execute tasks from a selected queue until the timeslice is exhausted,
     /// preemption is requested, or max polls is reached.
+    ///
+    /// Uses adaptive timing: measures the first few polls to calibrate how
+    /// often to call Instant::now(), avoiding per-poll syscall overhead for
+    /// fast tasks while maintaining accuracy for slow ones.
     fn run_timeslice(&self, qidx: usize, timeslice: Duration, enable_stats: bool) -> Instant {
         let now = Instant::now();
         let until = now + timeslice;
@@ -789,55 +873,106 @@ impl<K: QueueKey> Executor<K> {
                 .record_first_service_after_runnable(now);
         }
 
-        // Drain LIFO slot at start of timeslice - only tasks woken during
-        // this execution will benefit from LIFO cache locality. Tasks that
-        // have been sitting in LIFO across timeslices have already lost
-        // their cache benefit due to context switching.
+        // Drain LIFO slot at start of timeslice
         {
             let queue = &self.queues.borrow()[qidx];
             queue.task_queue.drain_lifo_to_mpsc();
         }
 
-        let mut start = now;
-        let mut polls_this_slice = 0u32;
         let max_polls = self.options.max_polls_per_yield;
+
+        // Phase 1: Calibrate — time the first K polls individually to measure
+        // average poll duration, then use that to set the sampling interval.
+        const CALIBRATE_POLLS: u32 = 4;
+        let mut polls_this_slice = 0u32;
+
+        for _ in 0..CALIBRATE_POLLS {
+            set_yield_maybe_deadline(until);
+            let Some(id) = self.pop_next_task_from_queue(qidx) else {
+                break;
+            };
+            let completed = self.poll_task(id);
+            if completed {
+                self.complete_task(id, qidx);
+            }
+            polls_this_slice += 1;
+            if polls_this_slice >= max_polls {
+                break;
+            }
+        }
+
+        // Sample after calibration
+        let sample_now = Instant::now();
+        let calibrate_elapsed = sample_now.saturating_duration_since(now);
+        self.charge_class(qidx, calibrate_elapsed);
+
+        if polls_this_slice == 0 || polls_this_slice >= max_polls || sample_now > until {
+            return sample_now;
+        }
+
+        // Compute adaptive sample interval: target ~2µs between Instant::now() calls,
+        // clamped to [1, 16]. Fast polls → sample every 16. Slow polls → every poll.
+        let avg_poll_ns = calibrate_elapsed.as_nanos() / polls_this_slice as u128;
+        let sample_interval = if avg_poll_ns == 0 {
+            16u32
+        } else {
+            (2000u128 / avg_poll_ns).clamp(1, 16) as u32
+        };
+
+        // Phase 2: Run remaining polls with sampled timing
+        let mut last_sample = sample_now;
+        let mut polls_since_sample = 0u32;
 
         loop {
             set_yield_maybe_deadline(until);
 
             let Some(id) = self.pop_next_task_from_queue(qidx) else {
-                break; // Queue became empty
+                break;
             };
 
-            let (completed, elapsed) = self.poll_task(id, qidx, start);
-            let end = start + elapsed;
-
+            let completed = self.poll_task(id);
             if completed {
                 self.complete_task(id, qidx);
             }
-            start = end;
             polls_this_slice += 1;
+            polls_since_sample += 1;
 
-            // Yield to driver after max_polls_per_yield polls to let reactor process I/O
+            // Periodic time check
+            if polls_since_sample >= sample_interval {
+                let sample_now = Instant::now();
+                let elapsed = sample_now.saturating_duration_since(last_sample);
+                self.charge_class(qidx, elapsed);
+                last_sample = sample_now;
+                polls_since_sample = 0;
+
+                if sample_now > until {
+                    if enable_stats {
+                        self.stats.borrow_mut().record_poll(elapsed, true);
+                        let mut queues = self.queues.borrow_mut();
+                        queues[qidx].stats.record_slice_overrun();
+                        queues[qidx].stats.record_slice_exhausted();
+                    }
+                    break;
+                }
+            }
+
             if polls_this_slice >= max_polls {
                 break;
             }
-
-            if end > until {
-                if enable_stats {
-                    self.stats.borrow_mut().record_poll(elapsed, true);
-                    let mut queues = self.queues.borrow_mut();
-                    queues[qidx].stats.record_slice_overrun();
-                    queues[qidx].stats.record_slice_exhausted();
-                }
-                break;
-            }
-            // Check for preemption - a higher priority queue has tasks
             if self.preempt_state.check() {
                 break;
             }
         }
-        start
+
+        // Charge any remaining unsampled polls
+        if polls_since_sample > 0 {
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(last_sample);
+            self.charge_class(qidx, elapsed);
+            last_sample = now;
+        }
+
+        last_sample
     }
 
     /// Yield to the driver and record stats.
@@ -884,10 +1019,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let executor = ExecutorBuilder::new()
-                    .with_queue(0, 1)
-                    .build()
-                    .unwrap();
+                let executor = ExecutorBuilder::new().with_queue(0, 1).build().unwrap();
                 let counter = Arc::new(AtomicU32::new(0));
 
                 let counter_clone = counter.clone();
@@ -911,10 +1043,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let executor = ExecutorBuilder::new()
-                    .with_queue(0, 1)
-                    .build()
-                    .unwrap();
+                let executor = ExecutorBuilder::new().with_queue(0, 1).build().unwrap();
 
                 let result = executor.run_until(async {
                     let queue = executor.queue(0).unwrap();
@@ -934,10 +1063,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let executor = ExecutorBuilder::new()
-                    .with_queue(0, 1)
-                    .build()
-                    .unwrap();
+                let executor = ExecutorBuilder::new().with_queue(0, 1).build().unwrap();
                 let started = Arc::new(AtomicBool::new(false));
                 let completed = Arc::new(AtomicBool::new(false));
                 let started_clone = started.clone();
@@ -1042,10 +1168,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let executor = ExecutorBuilder::new()
-                    .with_queue(0, 1)
-                    .build()
-                    .unwrap();
+                let executor = ExecutorBuilder::new().with_queue(0, 1).build().unwrap();
                 let queue = executor.queue(0).unwrap();
                 let execution_order = Arc::new(Mutex::new(Vec::new()));
 
@@ -1085,10 +1208,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let executor = ExecutorBuilder::new()
-                    .with_queue(0, 1)
-                    .build()
-                    .unwrap();
+                let executor = ExecutorBuilder::new().with_queue(0, 1).build().unwrap();
                 let queue = executor.queue(0).unwrap();
                 let counter = Arc::new(AtomicU32::new(0));
                 let counter_clone = counter.clone();
@@ -1119,10 +1239,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let executor = ExecutorBuilder::new()
-                    .with_queue(0, 1)
-                    .build()
-                    .unwrap();
+                let executor = ExecutorBuilder::new().with_queue(0, 1).build().unwrap();
                 let queue = executor.queue(0).unwrap();
                 let counter = Arc::new(AtomicU32::new(0));
 
@@ -1154,10 +1271,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let executor = ExecutorBuilder::new()
-                    .with_queue(0, 1)
-                    .build()
-                    .unwrap();
+                let executor = ExecutorBuilder::new().with_queue(0, 1).build().unwrap();
                 let queue = executor.queue(0).unwrap();
                 let executed = Arc::new(AtomicBool::new(false));
 
@@ -1291,10 +1405,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let executor = ExecutorBuilder::new()
-                    .with_queue(0, 1)
-                    .build()
-                    .unwrap();
+                let executor = ExecutorBuilder::new().with_queue(0, 1).build().unwrap();
                 let queue = executor.queue(0).unwrap();
                 let counter1 = Arc::new(AtomicU32::new(0));
                 let counter1_clone = counter1.clone();
@@ -1351,10 +1462,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let executor = ExecutorBuilder::new()
-                    .with_queue(0, 1)
-                    .build()
-                    .unwrap();
+                let executor = ExecutorBuilder::new().with_queue(0, 1).build().unwrap();
                 let counter = Arc::new(AtomicU32::new(0));
                 let counter_clone = counter.clone();
                 let queue = executor.queue(0).unwrap();
@@ -1431,10 +1539,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let executor = ExecutorBuilder::new()
-                    .with_queue(0, 1)
-                    .build()
-                    .unwrap();
+                let executor = ExecutorBuilder::new().with_queue(0, 1).build().unwrap();
                 let queue = executor.queue(0).unwrap();
                 let handle = tokio::task::spawn_local(async move {
                     executor.run_until(sleep(Duration::from_millis(100))).await;
@@ -1546,6 +1651,70 @@ mod tests {
                         let _ = handle.await;
                     })
                     .await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_spawn_detached_runs_to_completion() {
+        let local = LocalSet::new();
+        local
+            .run_until(async {
+                let executor = ExecutorBuilder::new().with_queue(0, 1).build().unwrap();
+                let counter = Arc::new(AtomicU32::new(0));
+
+                let counter_clone = counter.clone();
+                let result = executor.run_until(async {
+                    let queue = executor.queue(0).unwrap();
+                    queue.spawn_detached(async move {
+                        counter_clone.fetch_add(1, Ordering::Relaxed);
+                    });
+                    // Spawn a second task whose completion signals the executor to stop.
+                    // Since both tasks are on the same queue, the detached task
+                    // will have run by the time the sentinel completes.
+                    let queue2 = executor.queue(0).unwrap();
+                    let handle = queue2.spawn(async { 99 });
+                    handle.await
+                });
+                let result = timeout(Duration::from_millis(100), result).await;
+                assert!(result.is_ok(), "Executor should finish");
+                assert_eq!(
+                    counter.load(Ordering::Relaxed),
+                    1,
+                    "Detached task should have run"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_spawn_detached_many_tasks() {
+        let local = LocalSet::new();
+        local
+            .run_until(async {
+                let executor = ExecutorBuilder::new().with_queue(0, 1).build().unwrap();
+                let counter = Arc::new(AtomicU32::new(0));
+
+                let counter_clone = counter.clone();
+                let result = executor.run_until(async {
+                    let queue = executor.queue(0).unwrap();
+                    for _ in 0..1000 {
+                        let c = counter_clone.clone();
+                        queue.spawn_detached(async move {
+                            c.fetch_add(1, Ordering::Relaxed);
+                        });
+                    }
+                    let queue2 = executor.queue(0).unwrap();
+                    let handle = queue2.spawn(async { 0 });
+                    handle.await
+                });
+                let result = timeout(Duration::from_millis(500), result).await;
+                assert!(result.is_ok(), "Executor should finish");
+                assert_eq!(
+                    counter.load(Ordering::Relaxed),
+                    1000,
+                    "All detached tasks should have run"
+                );
             })
             .await;
     }

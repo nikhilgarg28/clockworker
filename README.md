@@ -4,7 +4,7 @@ Clockworker, loosely inspired by Seastar, is a single-threaded async executor
 with fair scheduling across multiple queues. Clockworker is agnostic to the underlying
 async runtime and can sit on top of any runtime like Tokio, Monoio, or Smol.
 
-```
+```text
 ┌─────────────────────────────────────────────────────┐
 │                Your Application                     │
 ├─────────────────────────────────────────────────────┤
