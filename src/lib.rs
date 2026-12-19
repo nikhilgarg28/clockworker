@@ -10,6 +10,6 @@ mod queue;
 mod stats;
 mod task;
 
-pub use executor::{yield_maybe, Executor, ExecutorBuilder};
+pub use executor::{yield_maybe, Executor, ExecutorBuilder, QueueHandle};
 pub use join::{JoinError, JoinHandle};
 pub use queue::{Queue, QueueKey};
